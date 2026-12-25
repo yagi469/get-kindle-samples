@@ -52,7 +52,7 @@ CSV_HEADERS = [
     "通常価格",
     "Kindle価格",
     "実質価格",
-    "Kindle Unlimited",
+    "Kindle+",
     "ダウンロード状況",
     "配信済み端末",
     "取得日",
@@ -578,7 +578,7 @@ def apply_points_to_samples(
         s.point_rate = point_rate
         s.effective_price = effective_price
         s.is_high_point = point_rate is not None and point_rate >= threshold
-        s.is_ku = bool(info.get("is_ku"))
+        s.is_ku = bool(info.get("is_kindle_plus") or info.get("is_ku"))
         s.points_checked_at = str(info.get("checked_at") or "").strip()
         s.points_status = str(info.get("status") or "ok").strip()
 
@@ -1001,6 +1001,7 @@ def _render_html(
     total_count = len(samples)
     high_point_count = sum(1 for s in samples if s.is_high_point)
     sale_count = sum(1 for s in samples if s.is_on_sale)
+    ku_count = sum(1 for s in samples if s.is_ku)
     points_checked_count = sum(1 for s in samples if s.points_checked_at)
     points_checked_rate = (
         round((points_checked_count / total_count) * 100) if total_count > 0 else 0
@@ -1099,11 +1100,11 @@ def _render_html(
     }}
     .summary-grid {{
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: repeat(6, minmax(0, 1fr));
       gap: 12px;
       margin-bottom: 18px;
     }}
-    @media (max-width: 980px) {{
+    @media (max-width: 1120px) {{
       .summary-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
     }}
     @media (max-width: 620px) {{
@@ -1147,6 +1148,16 @@ def _render_html(
     .summary-card.sale.active {{
       border-color: var(--sale);
       box-shadow: 0 0 0 3px rgba(194, 37, 92, 0.18);
+    }}
+    .summary-card.ku {{
+      background: linear-gradient(180deg, #effbfc, #ffffff);
+      border-color: #99e9f2;
+    }}
+    .summary-card.ku .summary-label,
+    .summary-card.ku .summary-value {{ color: var(--ku); }}
+    .summary-card.ku.active {{
+      border-color: var(--ku);
+      box-shadow: 0 0 0 3px rgba(12, 133, 153, 0.18);
     }}
     .summary-card.ok .summary-value {{ color: var(--ok); }}
     .summary-label {{
@@ -1310,6 +1321,11 @@ def _render_html(
       border-left: 5px solid var(--sale);
       background: linear-gradient(180deg, #fff5f9 0%, #ffffff 58%);
     }}
+    .card.is-ku {{
+      border-color: #99e9f2;
+      border-left: 5px solid var(--ku);
+      background: linear-gradient(180deg, #f3fcfd 0%, #ffffff 58%);
+    }}
     .card-body {{
       padding: 14px;
       display: flex;
@@ -1396,6 +1412,7 @@ def _render_html(
     }}
     .card.high-point .price-row .eff {{ color: var(--fire); }}
     .card.on-sale .price-row .eff {{ color: var(--sale); }}
+    .card.is-ku .price-row .eff {{ color: var(--ku); }}
     .badges {{
       display: flex;
       flex-wrap: wrap;
@@ -1484,6 +1501,8 @@ def _render_html(
     tr.high-point:hover td {{ background: #ffece0; }}
     tr.on-sale td {{ background: #fff3f8; }}
     tr.on-sale:hover td {{ background: #ffe3ee; }}
+    tr.is-ku td {{ background: #f2fbfc; }}
+    tr.is-ku:hover td {{ background: #e3f7fa; }}
     td a {{
       color: #1f5ea8;
       text-decoration: none;
@@ -1580,6 +1599,11 @@ def _render_html(
         <div class="summary-value" id="statOnSale">{sale_count}</div>
         <div class="summary-sub">{sale_threshold}%OFF〜 / セール</div>
       </button>
+      <button type="button" class="summary-card ku" data-card-mode="ku" id="cardKu">
+        <div class="summary-label">📚 Kindle+</div>
+        <div class="summary-value" id="statKu">{ku_count}</div>
+        <div class="summary-sub">読み放題対象</div>
+      </button>
       <button type="button" class="summary-card" data-card-mode="points_checked" id="cardPointsChecked">
         <div class="summary-label">価格／セール確認済み</div>
         <div class="summary-value" id="statPointsChecked">{points_checked_count}</div>
@@ -1599,6 +1623,7 @@ def _render_html(
         <option value="deal">🎯 お買い得（50%還元 or セール）</option>
         <option value="high">🔥 50%還元 ({threshold}%〜)</option>
         <option value="sale">🏷️ セール対象 ({sale_threshold}%OFF〜 / セール)</option>
+        <option value="ku">📚 Kindle+ 対象</option>
         <option value="mid">✨ 20%〜ポイント還元</option>
         <option value="checked">確認済み</option>
         <option value="unchecked">未確認</option>
@@ -1696,6 +1721,7 @@ def _render_html(
       const elStatTotal = document.getElementById("statTotal");
       const elStatHighPoint = document.getElementById("statHighPoint");
       const elStatOnSale = document.getElementById("statOnSale");
+      const elStatKu = document.getElementById("statKu");
       const elStatPointsChecked = document.getElementById("statPointsChecked");
       const elStatPointsCheckedRate = document.getElementById("statPointsCheckedRate");
       const elStatDownloaded = document.getElementById("statDownloaded");
@@ -1729,6 +1755,7 @@ def _render_html(
       const totalCount = SAMPLES.length;
       const highPointCount = SAMPLES.filter((s) => s.isHighPoint).length;
       const saleCount = SAMPLES.filter((s) => s.isOnSale).length;
+      const kuCount = SAMPLES.filter((s) => s.isKu).length;
       const pointsCheckedCount = SAMPLES.filter((s) => Boolean(s.pointsCheckedAt)).length;
       const pointsCheckedRate = totalCount > 0 ? Math.round((pointsCheckedCount / totalCount) * 100) : 0;
       const downloadedCount = SAMPLES.filter((s) => s.downloaded).length;
@@ -1737,6 +1764,7 @@ def _render_html(
       elStatTotal.textContent = String(totalCount);
       elStatHighPoint.textContent = String(highPointCount);
       elStatOnSale.textContent = String(saleCount);
+      elStatKu.textContent = String(kuCount);
       elStatPointsChecked.textContent = String(pointsCheckedCount);
       elStatPointsCheckedRate.textContent = `全体の ${{pointsCheckedRate}}%`;
       elStatDownloaded.textContent = String(downloadedCount);
@@ -1778,6 +1806,7 @@ def _render_html(
           if (state.pointFilter === "deal" && !(s.isHighPoint || s.isOnSale)) return false;
           if (state.pointFilter === "high" && !s.isHighPoint) return false;
           if (state.pointFilter === "sale" && !s.isOnSale) return false;
+          if (state.pointFilter === "ku" && !s.isKu) return false;
           if (state.pointFilter === "mid" && !(typeof s.pointRate === "number" && s.pointRate >= 20)) return false;
           if (state.pointFilter === "checked" && !s.pointsCheckedAt) return false;
           if (state.pointFilter === "unchecked" && Boolean(s.pointsCheckedAt)) return false;
@@ -1789,6 +1818,7 @@ def _render_html(
               s.asin || "",
               s.devicesText || "",
               s.saleLabel || "",
+              s.isKu ? "kindle+ キンドルプラス 読み放題" : "",
             ].join(" ").toLowerCase();
             if (!hay.includes(q)) return false;
           }}
@@ -1904,6 +1934,7 @@ def _render_html(
       function itemHighlightClass(s) {{
         if (s.isHighPoint) return "high-point";
         if (s.isOnSale) return "on-sale";
+        if (s.isKu) return "is-ku";
         return "";
       }}
 
@@ -1962,7 +1993,7 @@ def _render_html(
           if (saleBadge) badges.appendChild(saleBadge);
           const ptBadge = makePointBadge(s);
           if (ptBadge) badges.appendChild(ptBadge);
-          if (s.isKu) badges.appendChild(makeBadge("KU読み放題", "badge-ku"));
+          if (s.isKu) badges.appendChild(makeBadge("📚 Kindle+", "badge-ku"));
           badges.appendChild(
             makeBadge(
               s.downloaded ? "ダウンロード済み" : "未ダウンロード",
@@ -2029,7 +2060,7 @@ def _render_html(
           if (ptBadge) tdPoint.appendChild(ptBadge);
           if (s.isKu) {{
             if (saleBadge || ptBadge) tdPoint.appendChild(document.createTextNode(" "));
-            tdPoint.appendChild(makeBadge("KU読み放題", "badge-ku"));
+            tdPoint.appendChild(makeBadge("📚 Kindle+", "badge-ku"));
           }}
           const priceLine = makePriceLine(s);
           if (priceLine) tdPoint.appendChild(priceLine);
@@ -2083,6 +2114,7 @@ def _render_html(
             (mode === "all" && state.status === "all" && state.pointFilter === "all") ||
             (mode === "high_point" && state.pointFilter === "high") ||
             (mode === "on_sale" && state.pointFilter === "sale") ||
+            (mode === "ku" && state.pointFilter === "ku") ||
             (mode === "points_checked" && state.pointFilter === "checked") ||
             (mode === "downloaded" && state.status === "downloaded");
           card.classList.toggle("active", isActive);
@@ -2097,6 +2129,7 @@ def _render_html(
         if (state.pointFilter === "deal") hints.push("お買い得（50%還元 or セール）");
         if (state.pointFilter === "high") hints.push(`50%還元 (${{THRESHOLD}}%〜)`);
         if (state.pointFilter === "sale") hints.push(`セール対象 (${{SALE_THRESHOLD}}%OFF〜)`);
+        if (state.pointFilter === "ku") hints.push("Kindle+ 対象");
         if (state.pointFilter === "mid") hints.push("20%〜ポイント還元");
         if (state.pointFilter === "checked") hints.push("確認済み");
         if (state.pointFilter === "unchecked") hints.push("未確認");
@@ -2265,6 +2298,9 @@ def _render_html(
             state.status = "all";
           }} else if (mode === "on_sale") {{
             state.pointFilter = "sale";
+            state.status = "all";
+          }} else if (mode === "ku") {{
+            state.pointFilter = "ku";
             state.status = "all";
           }} else if (mode === "points_checked") {{
             state.pointFilter = "checked";
@@ -2544,6 +2580,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="50%%ポイント還元対象またはセール対象のみ出力",
     )
     parser.add_argument(
+        "--only-kindle-plus",
+        "--only-ku",
+        dest="only_kindle_plus",
+        action="store_true",
+        help="Kindle+（旧 Kindle Unlimited）対象のみ出力",
+    )
+    parser.add_argument(
         "--inspect",
         action="store_true",
         help="入力 JSON の構造を診断表示して終了",
@@ -2670,6 +2713,8 @@ def main(argv: list[str] | None = None) -> int:
         samples = [s for s in samples if s.is_on_sale]
     if args.only_deals:
         samples = [s for s in samples if s.is_high_point or s.is_on_sale]
+    if args.only_kindle_plus:
+        samples = [s for s in samples if s.is_ku]
 
     csv_path = args.out_dir / args.csv_name
     html_path = args.out_dir / args.html_name
@@ -2679,11 +2724,12 @@ def main(argv: list[str] | None = None) -> int:
     downloaded_count = sum(1 for s in samples if s.downloaded)
     high_point_count = sum(1 for s in samples if s.is_high_point)
     sale_count = sum(1 for s in samples if s.is_on_sale)
+    ku_count = sum(1 for s in samples if s.is_ku)
     checked_count = sum(1 for s in samples if s.points_checked_at)
     print(
         f"出力完了: 全 {len(samples)} 件"
         f"（🔥50%還元: {high_point_count} 件 / 🏷️セール対象: {sale_count} 件"
-        f" / 確認済み: {checked_count} 件 / DL済み: {downloaded_count} 件）"
+        f" / 📚Kindle+: {ku_count} 件 / 確認済み: {checked_count} 件 / DL済み: {downloaded_count} 件）"
     )
     print(f"  CSV : {csv_path.resolve()}")
     print(f"  HTML: {html_path.resolve()}")

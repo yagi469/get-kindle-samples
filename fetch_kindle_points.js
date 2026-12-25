@@ -60,6 +60,70 @@
     return Number.isFinite(num) && num >= 0 ? num : null;
   }
 
+  function detectKindlePlus(doc) {
+    const scopeSelectors = [
+      "#rightCol",
+      "#buybox",
+      "#ebooksInstantOrderUpdate_feature_div",
+      "#tmmSwatches .swatchElement.selected",
+      "#corePriceDisplay_desktop_feature_div",
+    ];
+    const scopes = [];
+    for (const sel of scopeSelectors) {
+      const el = doc.querySelector(sel);
+      if (el) scopes.push(el);
+    }
+
+    // 1. ボタン／フォーム要素（最も確実なシグナル）
+    const borrowSelectors = [
+      "#borrow-button",
+      "#oneClickBorrow",
+      'input[name="submit.borrow"]',
+      'form[action*="borrow"]',
+      '[id*="ku-enroll" i]',
+    ];
+    for (const scope of scopes) {
+      for (const bsel of borrowSelectors) {
+        if (scope.querySelector(bsel)) {
+          return { matched: true, reason: `borrow:${bsel}` };
+        }
+      }
+    }
+
+    // 2. ロゴ画像 alt / aria-label / アイコンクラス
+    const reAttr = /kindle\s*[+＋]|kindle\s*(?:unlimited|plus)/i;
+    for (const scope of scopes) {
+      const attrs = scope.querySelectorAll("img[alt], [aria-label], i[class]");
+      for (const node of attrs) {
+        const alt = node.getAttribute("alt") || "";
+        const aria = node.getAttribute("aria-label") || "";
+        const cls = node.getAttribute("class") || "";
+        if (reAttr.test(alt)) {
+          return { matched: true, reason: `alt:${alt.slice(0, 40)}` };
+        }
+        if (reAttr.test(aria)) {
+          return { matched: true, reason: `aria:${aria.slice(0, 40)}` };
+        }
+        if (/a-icon-kindle-unlimited|kindle-plus|kindle_plus/i.test(cls)) {
+          return { matched: true, reason: `class:${cls.slice(0, 40)}` };
+        }
+      }
+    }
+
+    // 3. 商品メイン領域のテキスト
+    const reText = /Kindle\s*[+＋]|キンドルプラス|Kindle\s+Unlimited|読み放題で読む|読み放題対象/i;
+    for (const scope of scopes) {
+      const text = (scope.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const m = text.match(reText);
+      if (m) {
+        return { matched: true, reason: `text:${m[0]}` };
+      }
+    }
+
+    return { matched: false, reason: "" };
+  }
+
   function parseProductHtml(html, asin) {
     const checkedAt = new Date().toISOString();
     // 巨大な <script>/<style> を事前除去して DOMParser の負荷を大幅に削減
@@ -167,18 +231,10 @@
       pointRate = 0;
     }
 
-    const kuSelectors = ["#buybox", "#tmmSwatches .swatchElement.selected"];
-    let isKu = false;
-    for (const sel of kuSelectors) {
-      const el = doc.querySelector(sel);
-      const text = el ? el.textContent || "" : "";
-      if (text.includes("Kindle Unlimited") || text.includes("読み放題")) {
-        isKu = true;
-        break;
-      }
-    }
+    const kuResult = detectKindlePlus(doc);
+    const isKu = kuResult.matched;
 
-    const status = priceYen !== null || points !== null ? "ok" : "unavailable";
+    const status = priceYen !== null || points !== null || isKu ? "ok" : "unavailable";
 
     // 通常／参考価格（取り消し線価格）の抽出
     const listPriceSelectors = [
@@ -306,7 +362,9 @@
       sale_label: saleLabel,
       points,
       point_rate: pointRate,
+      is_kindle_plus: isKu,
       is_ku: isKu,
+      kindle_plus_reason: kuResult.reason,
       checked_at: checkedAt,
       status,
       raw_point_text: rawPointText,
@@ -366,6 +424,7 @@
     const results = {};
     let highCount = 0;
     let saleCount = 0;
+    let kuCount = 0;
     let okCount = 0;
     let doneCount = 0;
     let cursor = 0;
@@ -383,7 +442,7 @@
       const rate = doneCount / elapsedSec;
       const remainSec = rate > 0 ? Math.round((targets.length - doneCount) / rate) : 0;
       console.log(
-        `[Kindleポイント確認] 進捗: ${doneCount}/${targets.length} 件 (経過 ${Math.round(elapsedSec)}秒 / 残り約 ${remainSec}秒 / 🔥50%還元: ${highCount}件 / 🏷️セール: ${saleCount}件)`
+        `[Kindleポイント確認] 進捗: ${doneCount}/${targets.length} 件 (経過 ${Math.round(elapsedSec)}秒 / 残り約 ${remainSec}秒 / 🔥50%還元: ${highCount}件 / 🏷️セール: ${saleCount}件 / 📚Kindle+: ${kuCount}件)`
       );
     }
 
@@ -464,13 +523,16 @@
             typeof parsed.point_rate === "number" &&
             parsed.point_rate >= HIGH_POINT_THRESHOLD;
           const isSale = Boolean(parsed.is_on_sale);
+          const isKu = Boolean(parsed.is_kindle_plus || parsed.is_ku);
           if (isHigh) highCount++;
           if (isSale) saleCount++;
+          if (isKu) kuCount++;
 
-          if (isHigh || isSale) {
+          if (isHigh || isSale || isKu) {
             const tags = [];
             if (isHigh) tags.push(`🔥 ${parsed.point_rate}%還元`);
             if (isSale) tags.push(`🏷️ ${parsed.sale_label || "セール"}`);
+            if (isKu) tags.push("📚 Kindle+");
             console.log(
               `%c[${tags.join(" / ")}] (${doneCount}/${targets.length}) ${asin} ¥${parsed.price_yen ?? "?"} / +${parsed.points ?? "?"}pt`,
               "color:#c2410c;font-weight:bold;"
@@ -516,6 +578,7 @@
     console.log(`  チェック件数  : ${Object.keys(results).length} 件（取得成功: ${okCount} 件）`);
     console.log(`  🔥 ${HIGH_POINT_THRESHOLD}%以上還元: ${highCount} 件`);
     console.log(`  🏷️ セール対象  : ${saleCount} 件`);
+    console.log(`  📚 Kindle+対象 : ${kuCount} 件`);
     console.log("次のコマンドで一覧 HTML / CSV に反映できます（既存キャッシュに自動マージ）:");
     console.log("  python lister.py --open");
     console.log("========================================");

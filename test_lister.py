@@ -290,6 +290,23 @@ class TestPointsAndSale(unittest.TestCase):
         self.assertEqual(by_asin["B0FP01"].sale_label, "")
         self.assertTrue(by_asin["B0FP02"].is_on_sale)
 
+    def test_kindle_plus_flag_supported(self) -> None:
+        samples = [
+            lister.KindleSample(asin="B0KP01", title="Kindle+新キー"),
+            lister.KindleSample(asin="B0KP02", title="旧KUキー"),
+            lister.KindleSample(asin="B0KP03", title="非対象"),
+        ]
+        points_map = {
+            "B0KP01": {"asin": "B0KP01", "is_kindle_plus": True, "point_rate": 1, "points": 10},
+            "B0KP02": {"asin": "B0KP02", "is_ku": True, "point_rate": 1, "points": 10},
+            "B0KP03": {"asin": "B0KP03", "is_kindle_plus": False, "is_ku": False},
+        }
+        lister.apply_points_to_samples(samples, points_map)
+        by_asin = {s.asin: s for s in samples}
+        self.assertTrue(by_asin["B0KP01"].is_ku)
+        self.assertTrue(by_asin["B0KP02"].is_ku)
+        self.assertFalse(by_asin["B0KP03"].is_ku)
+
 
 class TestParseKindleForPc(unittest.TestCase):
     def test_xml_and_content_scan(self) -> None:
@@ -396,7 +413,7 @@ class TestOutputsAndCli(unittest.TestCase):
             self.assertEqual(r1["通常価格"], "2000")
             self.assertEqual(r1["Kindle価格"], "1400")
             self.assertEqual(r1["実質価格"], "700")
-            self.assertEqual(r1["Kindle Unlimited"], "対象")
+            self.assertEqual(r1["Kindle+"], "対象")
             self.assertEqual(r1["ダウンロード状況"], "ダウンロード済み")
             self.assertEqual(r1["配信済み端末"], "iPad Air / iPhone 16 Pro")
 
@@ -438,6 +455,9 @@ class TestOutputsAndCli(unittest.TestCase):
                 'id="statTotal">1</div>',
                 'id="statHighPoint">1</div>',
                 'id="statOnSale">1</div>',
+                'id="statKu">',
+                "📚 Kindle+",
+                'value="ku"',
                 "pointsBatchSelect",
                 "copyPointsJsBtn",
                 "deal_score_desc",
@@ -516,6 +536,11 @@ class TestOutputsAndCli(unittest.TestCase):
             self.assertEqual(lister.main(["--demo", "--only-deals", "--out-dir", tmp, "--csv-name", "deals.csv"]), 0)
             with (Path(tmp) / "deals.csv").open("r", encoding="utf-8-sig", newline="") as f:
                 self.assertEqual(len(list(csv.reader(f))) - 1, 6)
+
+            # --only-kindle-plus: DEMO0007, 0010 (2件)
+            self.assertEqual(lister.main(["--demo", "--only-kindle-plus", "--out-dir", tmp, "--csv-name", "ku.csv"]), 0)
+            with (Path(tmp) / "ku.csv").open("r", encoding="utf-8-sig", newline="") as f:
+                self.assertEqual(len(list(csv.reader(f))) - 1, 2)
 
 
 if __name__ == "__main__":

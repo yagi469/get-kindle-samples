@@ -1,6 +1,6 @@
 # get-kindle-samples
 
-Amazon「コンテンツと端末の管理（MYCD）」から Kindle サンプル一覧を取得し、**ダウンロード済み／未ダウンロードの区別**、**50%ポイント還元対象**、**セール対象（割引率・参考価格）**をひと目で確認できる CSV / 単一 HTML を生成するツールです。
+Amazon「コンテンツと端末の管理（MYCD）」から Kindle サンプル一覧を取得し、**ダウンロード済み／未ダウンロードの区別**、**50%ポイント還元対象**、**セール対象（割引率・参考価格）**、**Kindle+（旧 Kindle Unlimited）対象**をひと目で確認できる CSV / 単一 HTML を生成するツールです。
 
 Python **標準ライブラリのみ**で動作し、外部パッケージのインストールは不要です。
 
@@ -9,7 +9,7 @@ Python **標準ライブラリのみ**で動作し、外部パッケージのイ
 | ファイル | 役割 |
 |---|---|
 | `extract_kindle_samples.js` | Amazon MYCD ページの DevTools Console で実行し、登録端末と全サンプルを `kindle_samples_raw.json` として書き出すスクリプト |
-| `fetch_kindle_points.js` | Amazon.co.jp の DevTools Console で実行し、対象 ASIN の価格・通常価格・割引率・セール種別・獲得ポイント・還元率・KU 対象を取得して `kindle_points.json` を書き出すスクリプト（4並列・安全停止・途中保存対応） |
+| `fetch_kindle_points.js` | Amazon.co.jp の DevTools Console で実行し、対象 ASIN の価格・通常価格・割引率・セール種別・獲得ポイント・還元率・Kindle+（旧 Kindle Unlimited）対象を取得して `kindle_points.json` を書き出すスクリプト（4並列・安全停止・途中保存対応） |
 | `lister.py` | 取得済み JSON から BOM 付き UTF-8 の CSV と、検索・フィルタ・並び替え可能な単一 HTML を生成する CLI ツール |
 | `test_lister.py` | `unittest` ベースのテストスイート |
 
@@ -71,6 +71,7 @@ python lister.py --open
 | `--only-50-point` | 50%ポイント還元対象のみ出力 |
 | `--only-sale` | セール対象のみ出力 |
 | `--only-deals` | 50%還元対象またはセール対象のみ出力 |
+| `--only-kindle-plus` | Kindle+（旧 Kindle Unlimited）対象のみ出力（エイリアス `--only-ku`） |
 | `--only-downloaded` | ダウンロード済みサンプルのみ出力 |
 | `--inspect` | 入力 JSON の構造を診断表示 |
 | `--out-dir DIR` | 出力先ディレクトリ（デフォルト `output/`） |
