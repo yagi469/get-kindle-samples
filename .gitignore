@@ -1,0 +1,18 @@
+# Generated outputs & personal Kindle library data
+output/
+kindle_samples_raw*.json
+kindle_points*.json
+kindle_points_cache.json
+*.csv
+*.html
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
