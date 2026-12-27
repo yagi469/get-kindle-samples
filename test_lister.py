@@ -543,5 +543,145 @@ class TestOutputsAndCli(unittest.TestCase):
                 self.assertEqual(len(list(csv.reader(f))) - 1, 2)
 
 
+class TestOwnedBooksMode(unittest.TestCase):
+    def test_parse_mycd_books_excludes_samples_and_maps_labels(self) -> None:
+        raw = {
+            "origin": "https://www.amazon.co.jp",
+            "devices": [
+                {"deviceSerialNumber": "DEV1", "deviceName": "iPad", "deviceFamily": "KINDLE_APP"},
+            ],
+            "items": [
+                {
+                    "asin": "B0B1",
+                    "title": "購入本",
+                    "authors": ["著者A"],
+                    "originType": "Purchase",
+                    "readStatus": "READ",
+                    "acquiredDate": "2026年12月01日",
+                    "targetDevices": {"DEV1": 1},
+                },
+                {
+                    "asin": "B0B2",
+                    "title": "貸出本KU",
+                    "originType": "KindleUnlimited",
+                    "readStatus": "UNREAD",
+                    "acquiredDate": "2026年11月01日",
+                },
+                {
+                    "asin": "B0B3",
+                    "title": "Prime本",
+                    "originType": "Prime",
+                    "acquiredDate": "2026年10月01日",
+                },
+                {
+                    "asin": "B0S1",
+                    "title": "サンプルは除外",
+                    "originType": "Sample",
+                },
+            ],
+        }
+        books, devices = lister.parse_mycd_json(raw, mode="books")
+        self.assertEqual(devices, ["iPad"])
+        self.assertEqual([b.asin for b in books], ["B0B1", "B0B2", "B0B3"])
+        self.assertEqual(lister._origin_type_label(books[0].origin_type), "購入済み")
+        self.assertEqual(lister._origin_type_label(books[1].origin_type), "Kindle+")
+        self.assertEqual(lister._origin_type_label(books[2].origin_type), "Prime Reading")
+        self.assertEqual(books[0].read_status, "既読")
+        self.assertEqual(books[0].source, "amazon_mycd_books")
+
+    def test_parse_kindle_for_pc_books_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            xml_path = tmp_path / "KindleSyncMetadataCache.xml"
+            content_dir = tmp_path / "My Kindle Content"
+            content_dir.mkdir()
+            (content_dir / "B0PC000003.kfx").write_bytes(b"dummy")
+            xml_content = """<?xml version="1.0" encoding="UTF-8"?>
+<response>
+  <add_update_list>
+    <meta_data>
+      <ASIN>B0PC000001</ASIN>
+      <title>サンプル本</title>
+      <cde_contenttype>EBSP</cde_contenttype>
+      <origins><origin><type>Sample</type></origin></origins>
+    </meta_data>
+    <meta_data>
+      <ASIN>B0PC000003</ASIN>
+      <title>購入本</title>
+      <cde_contenttype>EBOK</cde_contenttype>
+      <origins><origin><type>Purchase</type></origin></origins>
+    </meta_data>
+  </add_update_list>
+</response>
+"""
+            xml_path.write_text(xml_content, encoding="utf-8")
+            books, _ = lister.parse_kindle_for_pc(
+                xml_path=xml_path, content_dir=content_dir, mode="books"
+            )
+            self.assertEqual(len(books), 1)
+            self.assertEqual(books[0].asin, "B0PC000003")
+            self.assertTrue(books[0].downloaded)
+            self.assertEqual(books[0].source, "kindle_for_pc_books")
+
+    def test_cli_books_demo_csv_html_and_only_purchased(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            self.assertEqual(lister.main(["--books", "--demo", "--out-dir", tmp]), 0)
+            csv_path = tmp_path / "kindle_books.csv"
+            html_path = tmp_path / "kindle_books.html"
+            self.assertTrue(csv_path.is_file())
+            self.assertTrue(html_path.is_file())
+            self.assertTrue(csv_path.read_bytes().startswith(b"\xef\xbb\xbf"))
+
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[0], lister.BOOKS_CSV_HEADERS)
+            # デモ8件中サンプル1件が除外されて7件
+            self.assertEqual(len(rows) - 1, 7)
+
+            html_text = html_path.read_text(encoding="utf-8")
+            for token in (
+                "Kindle 所有本一覧",
+                'id="statTotal">7</div>',
+                'id="statPurchased">4</div>',
+                'id="statBorrowedKu">2</div>',
+                'id="statOtherOrigin">1</div>',
+                'id="statRead">4</div>',
+                "originSelect",
+                "readSelect",
+            ):
+                self.assertIn(token, html_text)
+
+            marker = '<script id="kindle-books-data" type="application/json">'
+            start = html_text.index(marker) + len(marker)
+            end = html_text.index("</script>", start)
+            parsed = json.loads(html_text[start:end])
+            self.assertEqual(len(parsed["books"]), 7)
+
+            js_start = html_text.index("<script>", end) + len("<script>")
+            js_end = html_text.index("</script>", js_start)
+            js_code = html_text[js_start:js_end]
+            self.assertIn('rows.join("\\r\\n")', js_code)
+            self.assertIn('const bom = "\\uFEFF";', js_code)
+            if shutil.which("node"):
+                js_path = tmp_path / "books_inline.js"
+                js_path.write_text(js_code, encoding="utf-8")
+                res = subprocess.run(
+                    ["node", "--check", str(js_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            # --only-purchased: 4件
+            self.assertEqual(
+                lister.main(["--books", "--demo", "--only-purchased", "--out-dir", tmp, "--csv-name", "purchased.csv"]),
+                0,
+            )
+            with (tmp_path / "purchased.csv").open("r", encoding="utf-8-sig", newline="") as f:
+                p_rows = list(csv.reader(f))
+            self.assertEqual(len(p_rows) - 1, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

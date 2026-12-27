@@ -9,6 +9,7 @@ Python **標準ライブラリのみ**で動作し、外部パッケージのイ
 | ファイル | 役割 |
 |---|---|
 | `extract_kindle_samples.js` | Amazon MYCD ページの DevTools Console で実行し、登録端末と全サンプルを `kindle_samples_raw.json` として書き出すスクリプト |
+| `extract_kindle_books.js` | Amazon MYCD ページの DevTools Console で実行し、購入済み＋Kindle+／Prime Reading 貸出中などの全所有本（サンプル除外）を `kindle_books_raw.json` として書き出すスクリプト |
 | `fetch_kindle_points.js` | Amazon.co.jp の DevTools Console で実行し、対象 ASIN の価格・通常価格・割引率・セール種別・獲得ポイント・還元率・Kindle+（旧 Kindle Unlimited）対象を取得して `kindle_points.json` を書き出すスクリプト（4並列・安全停止・途中保存対応） |
 | `lister.py` | 取得済み JSON から BOM 付き UTF-8 の CSV と、検索・フィルタ・並び替え可能な単一 HTML を生成する CLI ツール |
 | `test_lister.py` | `unittest` ベースのテストスイート |
@@ -46,7 +47,25 @@ python lister.py --open
    python lister.py --open
    ```
 
-### 4. その他のモード
+### 4. 所有本（購入済み＋Kindle+／Prime Reading 貸出中）を一覧化する
+
+サンプルとは別ファイル（`output/kindle_books.csv` / `output/kindle_books.html`）として出力します。
+
+1. 所有本抽出用 JavaScript をクリップボードにコピーします（Windows）。
+   ```powershell
+   python lister.py --copy-books-js
+   ```
+2. PC ブラウザで Amazon にログインし、[コンテンツと端末の管理](https://www.amazon.co.jp/hz/mycd/digital-console/contentlist/booksAll/dateDsc/) を開きます。
+3. `F12` キー → **Console** タブに貼り付けて Enter を押すと、`kindle_books_raw.json` が自動ダウンロードされます。
+4. CSV / HTML を生成して開きます。
+   ```powershell
+   python lister.py --books --open
+   ```
+
+- デモ確認: `python lister.py --books --demo --open`
+- 購入済みのみ出力: `python lister.py --books --only-purchased`
+
+### 5. その他のモード
 
 - **デモデータで試す**:
   ```powershell
@@ -62,7 +81,10 @@ python lister.py --open
 | オプション | 説明 |
 |---|---|
 | `input` | 入力 JSON パス（省略時は自動検出） |
+| `--books` | 所有本モード（購入済み＋Kindle+／Prime Reading 貸出中をサンプルと別ファイルで一覧化） |
 | `--copy-js` | `extract_kindle_samples.js` をクリップボードにコピー |
+| `--copy-books-js` | `extract_kindle_books.js` をクリップボードにコピー |
+| `--only-purchased` | 所有本モードで購入済みのみ出力 |
 | `--copy-points-js [N]` | 未確認サンプル先頭 N 件（デフォルト `100`、`0` で全未確認）のポイント・セール取得 JS をコピー |
 | `--concurrency N` | ポイント・セール取得 JS の同時並列数（デフォルト `4`） |
 | `--points PATH...` | ポイント JSON ファイルを手動指定（省略時は自動検出してキャッシュにマージ） |
@@ -86,5 +108,5 @@ python -m unittest discover -v
 ## 注意事項
 
 - 個人利用を目的としています。Amazon の UI や内部 API 仕様の変更により動作しなくなる場合があります。
-- 生成された `output/` や抽出 JSON（`kindle_samples_raw*.json` / `kindle_points*.json`）にはご自身のライブラリ情報や端末名が含まれるため、`.gitignore` で除外しています。
+- 生成された `output/` や抽出 JSON（`kindle_samples_raw*.json` / `kindle_books_raw*.json` / `kindle_points*.json`）にはご自身のライブラリ情報や端末名が含まれるため、`.gitignore` で除外しています。
 - 過度なリクエストは避け、429 / CAPTCHA が表示された場合は時間をおいてから実行してください。

@@ -29,6 +29,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 JS_SCRIPT_PATH = SCRIPT_DIR / "extract_kindle_samples.js"
+BOOKS_JS_SCRIPT_PATH = SCRIPT_DIR / "extract_kindle_books.js"
 POINTS_JS_PATH = SCRIPT_DIR / "fetch_kindle_points.js"
 DEFAULT_OUT_DIR = SCRIPT_DIR / "output"
 POINTS_CACHE_FILENAME = "kindle_points_cache.json"
@@ -62,6 +63,43 @@ CSV_HEADERS = [
     "確認日時",
     "表紙画像URL",
 ]
+
+BOOKS_CSV_HEADERS = [
+    "タイトル",
+    "著者",
+    "取得区分",
+    "元区分(originType)",
+    "既読状況",
+    "ダウンロード状況",
+    "配信済み端末",
+    "取得日",
+    "ASIN",
+    "Amazon商品ページ",
+    "表紙画像URL",
+]
+
+ORIGIN_TYPE_LABELS = {
+    "purchase": "購入済み",
+    "kindleunlimited": "Kindle+",
+    "koll": "Kindle+",
+    "prime": "Prime Reading",
+    "freetrial": "無料体験",
+    "publiclibrarylending": "レンタル・貸出",
+    "personallending": "レンタル・貸出",
+    "rental": "レンタル",
+    "comicsunlimited": "コミック読み放題",
+    "comixology": "コミック読み放題",
+    "deviceregistration": "端末特典",
+    "pottermore": "外部連携",
+    "sample": "サンプル",
+}
+
+
+def _origin_type_label(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return "不明"
+    return ORIGIN_TYPE_LABELS.get(s.lower(), s)
 
 
 @dataclass
@@ -322,8 +360,16 @@ def _normalize_read_status(raw: Any) -> str:
     return s
 
 
-def parse_mycd_json(data: dict[str, Any]) -> tuple[list[KindleSample], list[str]]:
-    """Amazon MYCD のエクスポート JSON をパースし、(サンプル一覧, 全端末名一覧) を返す。"""
+def parse_mycd_json(
+    data: dict[str, Any],
+    mode: str = "samples",
+) -> tuple[list[KindleSample], list[str]]:
+    """Amazon MYCD のエクスポート JSON をパースし、(一覧, 全端末名一覧) を返す。
+
+    mode:
+      - "samples": サンプルのみ抽出（従来互換）
+      - "books": サンプルを除外し、所有本・貸出本を抽出
+    """
     origin = str(data.get("origin") or "https://www.amazon.co.jp").rstrip("/")
     devices_raw = data.get("devices") if isinstance(data.get("devices"), list) else []
     device_map, kindle_device_names = _build_device_map(devices_raw)
@@ -349,8 +395,13 @@ def parse_mycd_json(data: dict[str, Any]) -> tuple[list[KindleSample], list[str]
             continue
 
         origin_type = str(item.get("originType") or item.get("origin_type") or "").strip()
-        if has_any_origin_type and origin_type and "sample" not in origin_type.lower():
-            continue
+        is_sample_origin = "sample" in origin_type.lower()
+        if mode == "books":
+            if is_sample_origin:
+                continue
+        else:
+            if has_any_origin_type and origin_type and not is_sample_origin:
+                continue
 
         asin = str(item.get("asin") or item.get("ASIN") or "").strip()
         if not asin:
@@ -409,8 +460,8 @@ def parse_mycd_json(data: dict[str, Any]) -> tuple[list[KindleSample], list[str]
                 read_status=read_status,
                 amazon_url=amazon_url,
                 cover_url=cover_url,
-                origin_type=origin_type or "Sample",
-                source="amazon_mycd",
+                origin_type=origin_type or ("Purchase" if mode == "books" else "Sample"),
+                source="amazon_mycd_books" if mode == "books" else "amazon_mycd",
             )
 
     samples = sorted(
@@ -642,6 +693,7 @@ def parse_kindle_for_pc(
     xml_path: Path | None = None,
     content_dir: Path | None = None,
     origin: str = "https://www.amazon.co.jp",
+    mode: str = "samples",
 ) -> tuple[list[KindleSample], list[str]]:
     """Kindle for PC のローカルキャッシュ XML とコンテンツフォルダを解析する。"""
     resolved_xml = xml_path or _find_kindle_pc_xml()
@@ -672,8 +724,12 @@ def parse_kindle_for_pc(
         is_sample = cde_type == "EBSP" or any(
             "sample" in ot.lower() for ot in origin_types
         )
-        if not is_sample:
-            continue
+        if mode == "books":
+            if is_sample:
+                continue
+        else:
+            if not is_sample:
+                continue
 
         asin = (meta.findtext("ASIN") or "").strip().upper()
         if not asin:
@@ -690,6 +746,7 @@ def parse_kindle_for_pc(
         acquired_date, acquired_ts = _parse_date(raw_date=purchase_date_raw or pub_date_raw)
 
         is_downloaded = asin in downloaded_asins
+        origin_type_val = origin_types[0] if origin_types else ("Purchase" if mode == "books" else "Sample")
         by_asin[asin] = KindleSample(
             asin=asin,
             title=title,
@@ -701,8 +758,8 @@ def parse_kindle_for_pc(
             read_status="",
             amazon_url=f"{origin.rstrip('/')}/dp/{asin}",
             cover_url="",
-            origin_type="Sample",
-            source="kindle_for_pc",
+            origin_type=origin_type_val,
+            source="kindle_for_pc_books" if mode == "books" else "kindle_for_pc",
         )
 
     samples = sorted(
@@ -901,10 +958,119 @@ def build_demo_points() -> dict[str, dict[str, Any]]:
     }
 
 
-def write_csv(samples: list[KindleSample], path: Path) -> None:
+def build_demo_books_data() -> dict[str, Any]:
+    """所有本モード動作確認用のダミーデータを返す。"""
+    devices = [
+        {"deviceSerialNumber": "DEV_IPHONE_16P_0001", "deviceAccountName": "iPhone 16 Pro"},
+        {"deviceSerialNumber": "DEV_IPAD_AIR_0002", "deviceAccountName": "iPad Air"},
+        {"deviceSerialNumber": "DEV_KINDLE_PW_0003", "deviceAccountName": "Kindle Paperwhite"},
+    ]
+    items = [
+        {
+            "asin": "B0BOOK0001",
+            "title": "リーダブルコード ―より良いコードを書くためのシンプルで実践的なテクニック",
+            "authors": ["Dustin Boswell", "Trevor Foucher"],
+            "acquiredDate": "2026年12月20日",
+            "originType": "Purchase",
+            "targetDevices": {"DEV_IPAD_AIR_0002": 1, "DEV_IPHONE_16P_0001": 1},
+            "readStatus": "READ",
+        },
+        {
+            "asin": "B0BOOK0002",
+            "title": "イシューからはじめよ 改訂版",
+            "authors": ["安宅 和人"],
+            "acquiredDate": "2026年12月12日",
+            "originType": "Purchase",
+            "targetDevices": {"DEV_IPHONE_16P_0001": 1},
+            "readStatus": "READ",
+        },
+        {
+            "asin": "B0BOOK0003",
+            "title": "反応しない練習",
+            "authors": ["草薙 龍瞬"],
+            "acquiredDate": "2026年11月30日",
+            "originType": "KindleUnlimited",
+            "targetDevices": {"DEV_IPAD_AIR_0002": 1},
+            "readStatus": "UNREAD",
+        },
+        {
+            "asin": "B0BOOK0004",
+            "title": "ゼロ秒思考 頭がよくなる世界一シンプルなトレーニング",
+            "authors": ["赤羽 雄二"],
+            "acquiredDate": "2026年11月10日",
+            "originType": "Prime",
+            "targetDevices": {"DEV_KINDLE_PW_0003": 1},
+            "readStatus": "UNREAD",
+        },
+        {
+            "asin": "B0BOOK0005",
+            "title": "データ指向アプリケーションデザイン",
+            "authors": ["Martin Kleppmann"],
+            "acquiredDate": "2026年10月18日",
+            "originType": "Purchase",
+            "targetDevices": {},
+            "readStatus": "UNREAD",
+        },
+        {
+            "asin": "B0BOOK0006",
+            "title": "地図から読む歴史 (講談社学術文庫)",
+            "authors": ["宮崎 正勝"],
+            "acquiredDate": "2026年09月25日",
+            "originType": "KindleUnlimited",
+            "targetDevices": {"DEV_IPHONE_16P_0001": 1},
+            "readStatus": "READ",
+        },
+        {
+            "asin": "B0BOOK0007",
+            "title": "思考の整理学",
+            "authors": ["外山 滋比古"],
+            "acquiredDate": "2026年08月14日",
+            "originType": "Purchase",
+            "targetDevices": {"DEV_KINDLE_PW_0003": 1, "DEV_IPAD_AIR_0002": 1},
+            "readStatus": "READ",
+        },
+        {
+            "asin": "B0BOOK0008",
+            "title": "サンプルは除外されるべき本",
+            "authors": ["テスト"],
+            "acquiredDate": "2026年08月01日",
+            "originType": "Sample",
+            "targetDevices": {},
+            "readStatus": "UNREAD",
+        },
+    ]
+    return {
+        "schema_version": 1,
+        "source": "demo_books",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "origin": "https://www.amazon.co.jp",
+        "devices": devices,
+        "total_count": len(items),
+        "items": items,
+    }
+
+
+def write_csv(samples: list[KindleSample], path: Path, mode: str = "samples") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
+        if mode == "books":
+            writer.writerow(BOOKS_CSV_HEADERS)
+            for s in samples:
+                writer.writerow([
+                    s.title,
+                    " / ".join(s.authors),
+                    _origin_type_label(s.origin_type),
+                    s.origin_type,
+                    s.read_status,
+                    "ダウンロード済み" if s.downloaded else "未ダウンロード",
+                    " / ".join(s.downloaded_devices),
+                    s.acquired_date,
+                    s.asin,
+                    s.amazon_url,
+                    s.cover_url,
+                ])
+            return
         writer.writerow(CSV_HEADERS)
         for s in samples:
             writer.writerow([
@@ -2336,6 +2502,986 @@ def _render_html(
 """
 
 
+def _render_books_html(
+    books: list[KindleSample],
+    all_devices: list[str],
+    meta: dict[str, Any],
+) -> str:
+    origin_labels = sorted({_origin_type_label(b.origin_type) for b in books})
+    payload = {
+        "meta": meta,
+        "devices": all_devices,
+        "origins": origin_labels,
+        "books": [
+            {
+                "asin": b.asin,
+                "title": b.title,
+                "authors": b.authors,
+                "authorsText": " / ".join(b.authors),
+                "acquiredDate": b.acquired_date,
+                "acquiredTimestamp": b.acquired_timestamp,
+                "downloaded": b.downloaded,
+                "devices": b.downloaded_devices,
+                "devicesText": " / ".join(b.downloaded_devices),
+                "readStatus": b.read_status,
+                "amazonUrl": b.amazon_url,
+                "coverUrl": b.cover_url,
+                "originType": b.origin_type,
+                "originLabel": _origin_type_label(b.origin_type),
+                "source": b.source,
+            }
+            for b in books
+        ],
+    }
+    embedded_json = _safe_json_for_html(payload)
+
+    total_count = len(books)
+    purchased_count = sum(1 for b in books if _origin_type_label(b.origin_type) == "購入済み")
+    ku_borrowed_count = sum(1 for b in books if _origin_type_label(b.origin_type) == "Kindle+")
+    other_origin_count = total_count - purchased_count - ku_borrowed_count
+    read_count = sum(1 for b in books if b.read_status == "既読")
+    downloaded_count = sum(1 for b in books if b.downloaded)
+    downloaded_rate = round((downloaded_count / total_count) * 100) if total_count > 0 else 0
+
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kindle 所有本一覧</title>
+  <style>
+    :root {{
+      --bg: #f5f7fb;
+      --surface: #ffffff;
+      --surface-subtle: #f0f3f9;
+      --text: #1b2430;
+      --text-muted: #5f6c7b;
+      --border: #dfe5ef;
+      --accent: #ff9900;
+      --accent-dark: #c97300;
+      --accent-soft: #fff4e0;
+      --ok: #0d7a52;
+      --ok-soft: #e6f6ef;
+      --ku: #0c8599;
+      --ku-bg: #e3fafc;
+      --prime: #1c7ed6;
+      --prime-bg: #e7f5ff;
+      --pending: #6b7280;
+      --pending-soft: #eef0f4;
+      --shadow: 0 1px 3px rgba(16, 24, 40, 0.06), 0 4px 14px rgba(16, 24, 40, 0.04);
+      --radius: 14px;
+    }}
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif;
+      line-height: 1.5;
+    }}
+    .container {{
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 24px 20px 56px;
+    }}
+    header {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }}
+    .title-group h1 {{
+      margin: 0;
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }}
+    .badge-brand {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #232f3e, #37475a);
+      color: #ff9900;
+      font-weight: 800;
+      font-size: 1.1rem;
+    }}
+    .meta-line {{
+      margin: 4px 0 0;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }}
+    .summary-grid {{
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }}
+    @media (max-width: 1120px) {{
+      .summary-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+    }}
+    @media (max-width: 620px) {{
+      .summary-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    .summary-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      box-shadow: var(--shadow);
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+      text-align: left;
+      width: 100%;
+    }}
+    .summary-card:hover {{
+      transform: translateY(-1px);
+      border-color: #c7d2e2;
+    }}
+    .summary-card.active {{
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(255, 153, 0, 0.2);
+    }}
+    .summary-card.purchase {{
+      background: linear-gradient(180deg, #effaf4, #ffffff);
+      border-color: #b2e2cb;
+    }}
+    .summary-card.purchase .summary-label,
+    .summary-card.purchase .summary-value {{ color: var(--ok); }}
+    .summary-card.ku {{
+      background: linear-gradient(180deg, #effbfc, #ffffff);
+      border-color: #99e9f2;
+    }}
+    .summary-card.ku .summary-label,
+    .summary-card.ku .summary-value {{ color: var(--ku); }}
+    .summary-card.read .summary-value {{ color: var(--accent-dark); }}
+    .summary-label {{
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      font-weight: 700;
+    }}
+    .summary-value {{
+      margin-top: 6px;
+      font-size: 1.55rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }}
+    .summary-sub {{
+      margin-top: 2px;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }}
+    .toolbar {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+    }}
+    .search-input {{
+      flex: 1 1 220px;
+      min-width: 170px;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.92rem;
+      color: var(--text);
+      background: var(--surface-subtle);
+      outline: none;
+    }}
+    .search-input:focus {{
+      background: #fff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(255, 153, 0, 0.15);
+    }}
+    .btn-group {{
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--surface-subtle);
+    }}
+    .btn-tab {{
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 8px 11px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .btn-tab.active {{
+      background: #232f3e;
+      color: #fff;
+    }}
+    select.control {{
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.83rem;
+      cursor: pointer;
+    }}
+    .btn-export {{
+      padding: 8px 13px;
+      border: 1px solid #d48200;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #1b2430;
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }}
+    .btn-export:hover {{ background: #f29100; }}
+    .result-info {{
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      margin: 0 0 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(285px, 1fr));
+      gap: 14px;
+    }}
+    .card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }}
+    .card:hover {{
+      transform: translateY(-2px);
+      box-shadow: 0 8px 22px rgba(16, 24, 40, 0.08);
+    }}
+    .card.origin-ku {{ border-left: 5px solid var(--ku); }}
+    .card.origin-prime {{ border-left: 5px solid var(--prime); }}
+    .card-body {{
+      padding: 14px;
+      display: flex;
+      gap: 12px;
+      flex: 1;
+    }}
+    .cover-wrap {{
+      flex: 0 0 78px;
+      height: 114px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    .cover-wrap img {{
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }}
+    .cover-placeholder {{
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(155deg, #2b394a, #42546a);
+      color: #fff;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-align: center;
+      padding: 6px;
+    }}
+    .card-info {{
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }}
+    .card-title {{
+      margin: 0;
+      font-size: 0.93rem;
+      font-weight: 700;
+      line-height: 1.36;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }}
+    .card-title a {{
+      color: var(--text);
+      text-decoration: none;
+    }}
+    .card-title a:hover {{
+      color: var(--accent-dark);
+      text-decoration: underline;
+    }}
+    .card-author {{
+      font-size: 0.79rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .badges {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: auto;
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }}
+    .badge-purchase {{ background: var(--ok-soft); color: var(--ok); }}
+    .badge-ku {{ background: var(--ku-bg); color: var(--ku); }}
+    .badge-prime {{ background: var(--prime-bg); color: var(--prime); }}
+    .badge-other {{ background: var(--pending-soft); color: #495057; }}
+    .badge-read {{ background: var(--accent-soft); color: var(--accent-dark); }}
+    .badge-ok {{ background: var(--ok-soft); color: var(--ok); }}
+    .badge-pending {{ background: var(--pending-soft); color: var(--pending); }}
+    .badge-dev {{ background: #edf2ff; color: #364fc7; font-weight: 600; }}
+    .card-footer {{
+      border-top: 1px solid var(--border);
+      padding: 9px 14px;
+      background: #fafbfd;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      gap: 8px;
+    }}
+    .card-footer a {{
+      color: #1f5ea8;
+      text-decoration: none;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .card-footer a:hover {{ text-decoration: underline; }}
+    .table-wrap {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow-x: auto;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }}
+    th, td {{
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }}
+    th {{
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      font-size: 0.77rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }}
+    tr:last-child td {{ border-bottom: 0; }}
+    tr:hover td {{ background: #fafcff; }}
+    td a {{
+      color: #1f5ea8;
+      text-decoration: none;
+      font-weight: 600;
+    }}
+    td a:hover {{ text-decoration: underline; }}
+    .empty {{
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 48px 20px;
+      text-align: center;
+      color: var(--text-muted);
+    }}
+    .hidden {{ display: none !important; }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="title-group">
+        <h1><span class="badge-brand">K</span>Kindle 所有本一覧</h1>
+        <p class="meta-line" id="metaLine"></p>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="サマリー">
+      <button type="button" class="summary-card active" data-card-mode="all" id="cardAll">
+        <div class="summary-label">全所有本</div>
+        <div class="summary-value" id="statTotal">{total_count}</div>
+        <div class="summary-sub">フィルタを解除</div>
+      </button>
+      <button type="button" class="summary-card purchase" data-card-mode="purchased" id="cardPurchased">
+        <div class="summary-label">購入済み</div>
+        <div class="summary-value" id="statPurchased">{purchased_count}</div>
+        <div class="summary-sub">クリックで抽出</div>
+      </button>
+      <button type="button" class="summary-card ku" data-card-mode="ku" id="cardBorrowedKu">
+        <div class="summary-label">Kindle+ 貸出中</div>
+        <div class="summary-value" id="statBorrowedKu">{ku_borrowed_count}</div>
+        <div class="summary-sub">読み放題で借用中</div>
+      </button>
+      <button type="button" class="summary-card" data-card-mode="other_origin" id="cardOtherOrigin">
+        <div class="summary-label">Prime 等その他</div>
+        <div class="summary-value" id="statOtherOrigin">{other_origin_count}</div>
+        <div class="summary-sub">Prime Reading 等</div>
+      </button>
+      <button type="button" class="summary-card read" data-card-mode="read" id="cardRead">
+        <div class="summary-label">既読</div>
+        <div class="summary-value" id="statRead">{read_count}</div>
+        <div class="summary-sub">読了マーク付き</div>
+      </button>
+      <button type="button" class="summary-card" data-card-mode="downloaded" id="cardDownloaded">
+        <div class="summary-label">ダウンロード済み</div>
+        <div class="summary-value" id="statDownloaded">{downloaded_count}</div>
+        <div class="summary-sub" id="statDownloadedRate">全体の {downloaded_rate}%</div>
+      </button>
+    </section>
+
+    <section class="toolbar" aria-label="検索とフィルタ">
+      <input type="search" id="searchInput" class="search-input" placeholder="タイトル・著者・ASIN・区分・端末名で検索..." />
+      <select id="originSelect" class="control" aria-label="取得区分フィルタ">
+        <option value="all">取得区分: すべて</option>
+        <option value="__other__">Prime 等その他</option>
+      </select>
+      <select id="readSelect" class="control" aria-label="既読フィルタ">
+        <option value="all">既読: すべて</option>
+        <option value="既読">既読のみ</option>
+        <option value="未読">未読のみ</option>
+      </select>
+      <div class="btn-group" role="group" aria-label="ダウンロード状態フィルタ">
+        <button type="button" class="btn-tab active" data-status="all">すべて</button>
+        <button type="button" class="btn-tab" data-status="downloaded">DL済み</button>
+        <button type="button" class="btn-tab" data-status="not_downloaded">未DL</button>
+      </div>
+      <select id="deviceSelect" class="control" aria-label="端末フィルタ">
+        <option value="all">すべての端末</option>
+      </select>
+      <select id="sortSelect" class="control" aria-label="並び替え">
+        <option value="date_desc">取得日: 新しい順</option>
+        <option value="date_asc">取得日: 古い順</option>
+        <option value="title_asc">タイトル: 昇順</option>
+        <option value="title_desc">タイトル: 降順</option>
+        <option value="author_asc">著者: 昇順</option>
+        <option value="origin_asc">取得区分順</option>
+      </select>
+      <div class="btn-group" role="group" aria-label="表示切替">
+        <button type="button" class="btn-tab active" data-view="grid">カード</button>
+        <button type="button" class="btn-tab" data-view="table">表</button>
+      </div>
+      <button type="button" id="exportCsvBtn" class="btn-export">絞り込み結果をCSV出力</button>
+    </section>
+
+    <div class="result-info">
+      <span id="resultCount"></span>
+      <span id="filterHint"></span>
+    </div>
+
+    <div id="gridView" class="grid"></div>
+    <div id="tableView" class="table-wrap hidden">
+      <table>
+        <thead>
+          <tr>
+            <th>タイトル</th>
+            <th>著者</th>
+            <th>取得区分</th>
+            <th>既読</th>
+            <th>状態</th>
+            <th>配信済み端末</th>
+            <th>取得日</th>
+            <th>ASIN</th>
+          </tr>
+        </thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+    <div id="emptyState" class="empty hidden">条件に一致する書籍がありません。</div>
+  </div>
+
+  <script id="kindle-books-data" type="application/json">{embedded_json}</script>
+  <script>
+    (() => {{
+      "use strict";
+
+      const rawText = document.getElementById("kindle-books-data").textContent || "{{}}";
+      const DATA = JSON.parse(rawText);
+      const BOOKS = Array.isArray(DATA.books) ? DATA.books : [];
+      const DEVICES = Array.isArray(DATA.devices) ? DATA.devices : [];
+      const ORIGINS = Array.isArray(DATA.origins) ? DATA.origins : [];
+      const META = DATA.meta || {{}};
+
+      const state = {{
+        query: "",
+        origin: "all",
+        read: "all",
+        status: "all",
+        device: "all",
+        sort: "date_desc",
+        view: "grid",
+      }};
+
+      const elMetaLine = document.getElementById("metaLine");
+      const elStatTotal = document.getElementById("statTotal");
+      const elStatPurchased = document.getElementById("statPurchased");
+      const elStatBorrowedKu = document.getElementById("statBorrowedKu");
+      const elStatOtherOrigin = document.getElementById("statOtherOrigin");
+      const elStatRead = document.getElementById("statRead");
+      const elStatDownloaded = document.getElementById("statDownloaded");
+      const elStatDownloadedRate = document.getElementById("statDownloadedRate");
+      const elSearch = document.getElementById("searchInput");
+      const elOriginSelect = document.getElementById("originSelect");
+      const elReadSelect = document.getElementById("readSelect");
+      const elDeviceSelect = document.getElementById("deviceSelect");
+      const elSortSelect = document.getElementById("sortSelect");
+      const elResultCount = document.getElementById("resultCount");
+      const elFilterHint = document.getElementById("filterHint");
+      const elGrid = document.getElementById("gridView");
+      const elTableWrap = document.getElementById("tableView");
+      const elTableBody = document.getElementById("tableBody");
+      const elEmpty = document.getElementById("emptyState");
+      const elExportBtn = document.getElementById("exportCsvBtn");
+
+      const sourceLabelMap = {{
+        amazon_mycd_books: "Amazon MYCD (スマホ / iPad 同期)",
+        kindle_for_pc_books: "Kindle for PC ローカルキャッシュ",
+        demo_books: "デモデータ",
+      }};
+      const sourceLabel = sourceLabelMap[META.source] || META.source || "不明";
+      elMetaLine.textContent = `データ元: ${{sourceLabel}} ／ 生成日時: ${{META.generated_at || ""}}`;
+
+      const totalCount = BOOKS.length;
+      const purchasedCount = BOOKS.filter((b) => b.originLabel === "購入済み").length;
+      const kuCount = BOOKS.filter((b) => b.originLabel === "Kindle+").length;
+      const otherCount = totalCount - purchasedCount - kuCount;
+      const readCount = BOOKS.filter((b) => b.readStatus === "既読").length;
+      const downloadedCount = BOOKS.filter((b) => b.downloaded).length;
+      const rate = totalCount > 0 ? Math.round((downloadedCount / totalCount) * 100) : 0;
+
+      elStatTotal.textContent = String(totalCount);
+      elStatPurchased.textContent = String(purchasedCount);
+      elStatBorrowedKu.textContent = String(kuCount);
+      elStatOtherOrigin.textContent = String(otherCount);
+      elStatRead.textContent = String(readCount);
+      elStatDownloaded.textContent = String(downloadedCount);
+      elStatDownloadedRate.textContent = `全体の ${{rate}}%`;
+
+      ORIGINS.forEach((label) => {{
+        const opt = document.createElement("option");
+        opt.value = label;
+        opt.textContent = label;
+        elOriginSelect.appendChild(opt);
+      }});
+      DEVICES.forEach((dev) => {{
+        const opt = document.createElement("option");
+        opt.value = dev;
+        opt.textContent = dev;
+        elDeviceSelect.appendChild(opt);
+      }});
+
+      function createPlaceholder(title) {{
+        const div = document.createElement("div");
+        div.className = "cover-placeholder";
+        const span = document.createElement("span");
+        span.textContent = (title || "Kindle").slice(0, 14);
+        div.appendChild(span);
+        return div;
+      }}
+
+      function makeBadge(text, cls) {{
+        const span = document.createElement("span");
+        span.className = `badge ${{cls}}`;
+        span.textContent = text;
+        return span;
+      }}
+
+      function originBadgeClass(label) {{
+        if (label === "購入済み") return "badge-purchase";
+        if (label === "Kindle+") return "badge-ku";
+        if (label === "Prime Reading") return "badge-prime";
+        return "badge-other";
+      }}
+
+      function cardOriginClass(label) {{
+        if (label === "Kindle+") return "origin-ku";
+        if (label === "Prime Reading") return "origin-prime";
+        return "";
+      }}
+
+      function getFilteredBooks() {{
+        const q = state.query.trim().toLowerCase();
+        const filtered = BOOKS.filter((b) => {{
+          if (state.origin === "__other__") {{
+            if (b.originLabel === "購入済み" || b.originLabel === "Kindle+") return false;
+          }} else if (state.origin !== "all" && b.originLabel !== state.origin) {{
+            return false;
+          }}
+          if (state.read !== "all" && b.readStatus !== state.read) return false;
+          if (state.status === "downloaded" && !b.downloaded) return false;
+          if (state.status === "not_downloaded" && b.downloaded) return false;
+          if (state.device !== "all" && !(b.devices || []).includes(state.device)) return false;
+          if (q) {{
+            const hay = [
+              b.title || "",
+              b.authorsText || "",
+              b.asin || "",
+              b.originLabel || "",
+              b.devicesText || "",
+            ].join(" ").toLowerCase();
+            if (!hay.includes(q)) return false;
+          }}
+          return true;
+        }});
+
+        filtered.sort((a, b) => {{
+          switch (state.sort) {{
+            case "date_asc":
+              return (a.acquiredTimestamp || 0) - (b.acquiredTimestamp || 0) ||
+                (a.title || "").localeCompare(b.title || "", "ja");
+            case "title_asc":
+              return (a.title || "").localeCompare(b.title || "", "ja");
+            case "title_desc":
+              return (b.title || "").localeCompare(a.title || "", "ja");
+            case "author_asc":
+              return (a.authorsText || "").localeCompare(b.authorsText || "", "ja") ||
+                (a.title || "").localeCompare(b.title || "", "ja");
+            case "origin_asc":
+              return (a.originLabel || "").localeCompare(b.originLabel || "", "ja") ||
+                (b.acquiredTimestamp || 0) - (a.acquiredTimestamp || 0);
+            case "date_desc":
+            default:
+              return (b.acquiredTimestamp || 0) - (a.acquiredTimestamp || 0) ||
+                (a.title || "").localeCompare(b.title || "", "ja");
+          }}
+        }});
+        return filtered;
+      }}
+
+      function renderCards(list) {{
+        elGrid.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        list.forEach((b) => {{
+          const card = document.createElement("article");
+          const oc = cardOriginClass(b.originLabel);
+          card.className = oc ? `card ${{oc}}` : "card";
+
+          const body = document.createElement("div");
+          body.className = "card-body";
+
+          const coverWrap = document.createElement("div");
+          coverWrap.className = "cover-wrap";
+          if (b.coverUrl) {{
+            const img = document.createElement("img");
+            img.src = b.coverUrl;
+            img.alt = b.title || "";
+            img.loading = "lazy";
+            img.addEventListener("error", () => {{
+              coverWrap.innerHTML = "";
+              coverWrap.appendChild(createPlaceholder(b.title));
+            }});
+            coverWrap.appendChild(img);
+          }} else {{
+            coverWrap.appendChild(createPlaceholder(b.title));
+          }}
+
+          const info = document.createElement("div");
+          info.className = "card-info";
+
+          const h2 = document.createElement("h2");
+          h2.className = "card-title";
+          const titleLink = document.createElement("a");
+          titleLink.href = b.amazonUrl || "#";
+          titleLink.target = "_blank";
+          titleLink.rel = "noopener noreferrer";
+          titleLink.textContent = b.title || "";
+          h2.appendChild(titleLink);
+
+          const author = document.createElement("div");
+          author.className = "card-author";
+          author.textContent = b.authorsText || "著者情報なし";
+
+          const badges = document.createElement("div");
+          badges.className = "badges";
+          badges.appendChild(makeBadge(b.originLabel || "不明", originBadgeClass(b.originLabel)));
+          if (b.readStatus) {{
+            badges.appendChild(makeBadge(b.readStatus, "badge-read"));
+          }}
+          badges.appendChild(
+            makeBadge(
+              b.downloaded ? "ダウンロード済み" : "未ダウンロード",
+              b.downloaded ? "badge-ok" : "badge-pending"
+            )
+          );
+          (b.devices || []).forEach((dev) => {{
+            badges.appendChild(makeBadge(dev, "badge-dev"));
+          }});
+
+          info.appendChild(h2);
+          info.appendChild(author);
+          info.appendChild(badges);
+          body.appendChild(coverWrap);
+          body.appendChild(info);
+
+          const footer = document.createElement("div");
+          footer.className = "card-footer";
+          const dateSpan = document.createElement("span");
+          dateSpan.textContent = b.acquiredDate ? `取得: ${{b.acquiredDate}}` : `ASIN: ${{b.asin}}`;
+          const link = document.createElement("a");
+          link.href = b.amazonUrl || "#";
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "Amazonで見る ↗";
+          footer.appendChild(dateSpan);
+          footer.appendChild(link);
+
+          card.appendChild(body);
+          card.appendChild(footer);
+          frag.appendChild(card);
+        }});
+        elGrid.appendChild(frag);
+      }}
+
+      function renderTable(list) {{
+        elTableBody.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        list.forEach((b) => {{
+          const tr = document.createElement("tr");
+
+          const tdTitle = document.createElement("td");
+          const a = document.createElement("a");
+          a.href = b.amazonUrl || "#";
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = b.title || "";
+          tdTitle.appendChild(a);
+
+          const tdAuthor = document.createElement("td");
+          tdAuthor.textContent = b.authorsText || "";
+
+          const tdOrigin = document.createElement("td");
+          tdOrigin.style.whiteSpace = "nowrap";
+          tdOrigin.appendChild(makeBadge(b.originLabel || "不明", originBadgeClass(b.originLabel)));
+
+          const tdRead = document.createElement("td");
+          tdRead.style.whiteSpace = "nowrap";
+          tdRead.textContent = b.readStatus || "";
+
+          const tdStatus = document.createElement("td");
+          tdStatus.appendChild(
+            makeBadge(
+              b.downloaded ? "ダウンロード済み" : "未ダウンロード",
+              b.downloaded ? "badge-ok" : "badge-pending"
+            )
+          );
+
+          const tdDev = document.createElement("td");
+          tdDev.textContent = b.devicesText || "";
+
+          const tdDate = document.createElement("td");
+          tdDate.style.whiteSpace = "nowrap";
+          tdDate.textContent = b.acquiredDate || "";
+
+          const tdAsin = document.createElement("td");
+          tdAsin.style.whiteSpace = "nowrap";
+          tdAsin.textContent = b.asin || "";
+
+          tr.appendChild(tdTitle);
+          tr.appendChild(tdAuthor);
+          tr.appendChild(tdOrigin);
+          tr.appendChild(tdRead);
+          tr.appendChild(tdStatus);
+          tr.appendChild(tdDev);
+          tr.appendChild(tdDate);
+          tr.appendChild(tdAsin);
+          frag.appendChild(tr);
+        }});
+        elTableBody.appendChild(frag);
+      }}
+
+      function syncControls() {{
+        elOriginSelect.value = state.origin;
+        elReadSelect.value = state.read;
+        document.querySelectorAll("[data-status]").forEach((btn) => {{
+          btn.classList.toggle("active", btn.getAttribute("data-status") === state.status);
+        }});
+        document.querySelectorAll("[data-view]").forEach((btn) => {{
+          btn.classList.toggle("active", btn.getAttribute("data-view") === state.view);
+        }});
+        document.querySelectorAll("[data-card-mode]").forEach((card) => {{
+          const mode = card.getAttribute("data-card-mode");
+          const isActive =
+            (mode === "all" && state.origin === "all" && state.read === "all" && state.status === "all") ||
+            (mode === "purchased" && state.origin === "購入済み") ||
+            (mode === "ku" && state.origin === "Kindle+") ||
+            (mode === "other_origin" && state.origin === "__other__") ||
+            (mode === "read" && state.read === "既読") ||
+            (mode === "downloaded" && state.status === "downloaded");
+          card.classList.toggle("active", isActive);
+        }});
+      }}
+
+      function render() {{
+        syncControls();
+        const list = getFilteredBooks();
+        elResultCount.textContent = `${{list.length}} 件表示中（全 ${{totalCount}} 件）`;
+        const hints = [];
+        if (state.origin === "__other__") hints.push("区分: Prime 等その他");
+        else if (state.origin !== "all") hints.push(`区分: ${{state.origin}}`);
+        if (state.read !== "all") hints.push(`既読: ${{state.read}}`);
+        if (state.device !== "all") hints.push(`端末: ${{state.device}}`);
+        elFilterHint.textContent = hints.length > 0 ? `絞り込み: ${{hints.join(" / ")}}` : "";
+
+        if (list.length === 0) {{
+          elGrid.classList.add("hidden");
+          elTableWrap.classList.add("hidden");
+          elEmpty.classList.remove("hidden");
+          return;
+        }}
+        elEmpty.classList.add("hidden");
+
+        if (state.view === "grid") {{
+          elGrid.classList.remove("hidden");
+          elTableWrap.classList.add("hidden");
+          renderCards(list);
+        }} else {{
+          elGrid.classList.add("hidden");
+          elTableWrap.classList.remove("hidden");
+          renderTable(list);
+        }}
+      }}
+
+      function csvEscape(value) {{
+        const s = String(value ?? "");
+        if (/[",\\r\\n]/.test(s)) {{
+          return '"' + s.replace(/"/g, '""') + '"';
+        }}
+        return s;
+      }}
+
+      function exportFilteredCsv() {{
+        const list = getFilteredBooks();
+        const headers = {json.dumps(BOOKS_CSV_HEADERS, ensure_ascii=False)};
+        const rows = [headers.map(csvEscape).join(",")];
+        list.forEach((b) => {{
+          rows.push([
+            b.title || "",
+            b.authorsText || "",
+            b.originLabel || "",
+            b.originType || "",
+            b.readStatus || "",
+            b.downloaded ? "ダウンロード済み" : "未ダウンロード",
+            b.devicesText || "",
+            b.acquiredDate || "",
+            b.asin || "",
+            b.amazonUrl || "",
+            b.coverUrl || "",
+          ].map(csvEscape).join(","));
+        }});
+        const bom = "\\uFEFF";
+        const blob = new Blob([bom + rows.join("\\r\\n")], {{ type: "text/csv;charset=utf-8;" }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "kindle_books_filtered.csv";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }}
+
+      elSearch.addEventListener("input", (e) => {{
+        state.query = e.target.value;
+        render();
+      }});
+      elOriginSelect.addEventListener("change", (e) => {{
+        state.origin = e.target.value;
+        render();
+      }});
+      elReadSelect.addEventListener("change", (e) => {{
+        state.read = e.target.value;
+        render();
+      }});
+      elDeviceSelect.addEventListener("change", (e) => {{
+        state.device = e.target.value;
+        render();
+      }});
+      elSortSelect.addEventListener("change", (e) => {{
+        state.sort = e.target.value;
+        render();
+      }});
+      document.querySelectorAll("[data-status]").forEach((btn) => {{
+        btn.addEventListener("click", () => {{
+          state.status = btn.getAttribute("data-status") || "all";
+          render();
+        }});
+      }});
+      document.querySelectorAll("[data-card-mode]").forEach((card) => {{
+        card.addEventListener("click", () => {{
+          const mode = card.getAttribute("data-card-mode");
+          state.origin = "all";
+          state.read = "all";
+          state.status = "all";
+          if (mode === "purchased") state.origin = "購入済み";
+          else if (mode === "ku") state.origin = "Kindle+";
+          else if (mode === "other_origin") state.origin = "__other__";
+          else if (mode === "read") state.read = "既読";
+          else if (mode === "downloaded") state.status = "downloaded";
+          render();
+        }});
+      }});
+      document.querySelectorAll("[data-view]").forEach((btn) => {{
+        btn.addEventListener("click", () => {{
+          state.view = btn.getAttribute("data-view") || "grid";
+          render();
+        }});
+      }});
+      elExportBtn.addEventListener("click", exportFilteredCsv);
+
+      render();
+    }})();
+  </script>
+</body>
+</html>
+"""
+
+
 def write_html(
     samples: list[KindleSample],
     path: Path,
@@ -2351,22 +3497,26 @@ def write_html(
         "generated_at",
         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
-    html_text = _render_html(samples, devices, merged_meta)
+    if merged_meta.get("mode") == "books":
+        html_text = _render_books_html(samples, devices, merged_meta)
+    else:
+        html_text = _render_html(samples, devices, merged_meta)
     path.write_text(html_text, encoding="utf-8")
 
 
-def find_latest_raw_json() -> Path | None:
+def find_latest_raw_json(mode: str = "samples") -> Path | None:
+    prefix = "kindle_books_raw" if mode == "books" else "kindle_samples_raw"
     candidates: list[Path] = []
     direct = [
-        Path("kindle_samples_raw.json"),
-        SCRIPT_DIR / "kindle_samples_raw.json",
+        Path(f"{prefix}.json"),
+        SCRIPT_DIR / f"{prefix}.json",
     ]
     for p in direct:
         if p.is_file():
             candidates.append(p)
     downloads_dir = Path.home() / "Downloads"
     if downloads_dir.is_dir():
-        for match in glob.glob(str(downloads_dir / "kindle_samples_raw*.json")):
+        for match in glob.glob(str(downloads_dir / f"{prefix}*.json")):
             p = Path(match)
             if p.is_file():
                 candidates.append(p)
@@ -2408,6 +3558,31 @@ def _copy_text_to_clipboard(text: str) -> bool:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def copy_books_js_to_clipboard() -> None:
+    if not BOOKS_JS_SCRIPT_PATH.is_file():
+        print(f"エラー: JSファイルが見つかりません: {BOOKS_JS_SCRIPT_PATH}", file=sys.stderr)
+        sys.exit(1)
+
+    text = BOOKS_JS_SCRIPT_PATH.read_text(encoding="utf-8")
+    copied = _copy_text_to_clipboard(text)
+
+    print("=" * 64)
+    if copied:
+        print("所有本抽出用 JavaScript をクリップボードにコピーしました！")
+    else:
+        print(f"クリップボードへのコピーに失敗しました。手動で開いてください: {BOOKS_JS_SCRIPT_PATH}")
+    print("=" * 64)
+    print("【手順（購入済み＋Kindle+／Prime Reading貸出中の全所有本を取得）】")
+    print("1. PC ブラウザで Amazon にログインし、以下を開く:")
+    print(f"   {MYCD_URL}")
+    print("2. F12 キーを押して DevTools →「Console」タブを開く")
+    print("3. 貼り付けて Enter（初回に貼り付け警告が出たら allow pasting と入力）")
+    print("4. kindle_books_raw.json が自動ダウンロードされる")
+    print("5. 次のコマンドを実行して CSV / HTML を生成:")
+    print("   python lister.py --books --open")
+    print("=" * 64)
 
 
 def copy_js_to_clipboard() -> None:
@@ -2527,9 +3702,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="ダミーデータ（12件・ポイント還元・セール例あり）で CSV / HTML を生成",
     )
     parser.add_argument(
+        "--books",
+        action="store_true",
+        help="所有本モード（購入済み＋Kindle+／Prime Reading貸出中をサンプルと別ファイルで一覧化）",
+    )
+    parser.add_argument(
         "--copy-js",
         action="store_true",
         help="extract_kindle_samples.js をクリップボードにコピーして手順を表示",
+    )
+    parser.add_argument(
+        "--copy-books-js",
+        action="store_true",
+        help="extract_kindle_books.js をクリップボードにコピーして手順を表示",
+    )
+    parser.add_argument(
+        "--only-purchased",
+        action="store_true",
+        help="所有本モードで購入済みのみ出力",
     )
     parser.add_argument(
         "--copy-points-js",
@@ -2599,13 +3789,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--csv-name",
-        default="kindle_samples.csv",
-        help="CSV ファイル名（デフォルト: kindle_samples.csv）",
+        default=None,
+        help="CSV ファイル名（デフォルト: サンプル=kindle_samples.csv / 所有本=kindle_books.csv）",
     )
     parser.add_argument(
         "--html-name",
-        default="kindle_samples.html",
-        help="HTML ファイル名（デフォルト: kindle_samples.html）",
+        default=None,
+        help="HTML ファイル名（デフォルト: サンプル=kindle_samples.html / 所有本=kindle_books.html）",
     )
     parser.add_argument(
         "--only-downloaded",
@@ -2621,13 +3811,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _load_samples_from_args(args: argparse.Namespace) -> tuple[list[KindleSample], list[str], dict[str, Any]]:
+    mode = "books" if getattr(args, "books", False) else "samples"
     meta: dict[str, Any] = {
+        "mode": mode,
         "point_threshold": args.point_threshold,
         "sale_threshold": args.sale_threshold,
     }
     if args.demo:
+        if mode == "books":
+            raw_data = build_demo_books_data()
+            samples, all_devices = parse_mycd_json(raw_data, mode="books")
+            meta["source"] = "demo_books"
+            return samples, all_devices, meta
         raw_data = build_demo_data()
-        samples, all_devices = parse_mycd_json(raw_data)
+        samples, all_devices = parse_mycd_json(raw_data, mode="samples")
         meta["source"] = "demo"
         apply_points_to_samples(
             samples,
@@ -2641,11 +3838,20 @@ def _load_samples_from_args(args: argparse.Namespace) -> tuple[list[KindleSample
         samples, all_devices = parse_kindle_for_pc(
             xml_path=args.xml_path,
             content_dir=args.content_dir,
+            mode=mode,
         )
-        meta["source"] = "kindle_for_pc"
+        meta["source"] = "kindle_for_pc_books" if mode == "books" else "kindle_for_pc"
     else:
-        input_path = Path(args.input) if args.input else find_latest_raw_json()
+        input_path = Path(args.input) if args.input else find_latest_raw_json(mode=mode)
         if input_path is None or not input_path.is_file():
+            if mode == "books":
+                raise FileNotFoundError(
+                    "kindle_books_raw.json が見つかりません。\n"
+                    "先に以下を実行して抽出用 JS を取得し、Amazon の「コンテンツと端末の管理」で実行してください:\n"
+                    "  python lister.py --copy-books-js\n"
+                    "動作確認だけ試す場合:\n"
+                    "  python lister.py --books --demo --open"
+                )
             raise FileNotFoundError(
                 "kindle_samples_raw.json が見つかりません。\n"
                 "先に以下を実行して抽出用 JS を取得し、Amazon の「コンテンツと端末の管理」で実行してください:\n"
@@ -2654,20 +3860,22 @@ def _load_samples_from_args(args: argparse.Namespace) -> tuple[list[KindleSample
                 "  python lister.py --demo --open"
             )
         raw_data = json.loads(input_path.read_text(encoding="utf-8"))
-        samples, all_devices = parse_mycd_json(raw_data)
-        meta["source"] = str(raw_data.get("source") or "amazon_mycd")
+        samples, all_devices = parse_mycd_json(raw_data, mode=mode)
+        default_src = "amazon_mycd_books" if mode == "books" else "amazon_mycd"
+        meta["source"] = str(raw_data.get("source") or default_src)
         meta["input_file"] = str(input_path)
 
-    cache_path = args.out_dir / POINTS_CACHE_FILENAME
-    points_paths = list(args.points) if args.points is not None else find_points_json_files(args.out_dir)
-    points_map = load_and_merge_points(points_paths, cache_path=cache_path)
-    if points_map:
-        apply_points_to_samples(
-            samples,
-            points_map,
-            threshold=args.point_threshold,
-            sale_threshold=args.sale_threshold,
-        )
+    if mode == "samples":
+        cache_path = args.out_dir / POINTS_CACHE_FILENAME
+        points_paths = list(args.points) if args.points is not None else find_points_json_files(args.out_dir)
+        points_map = load_and_merge_points(points_paths, cache_path=cache_path)
+        if points_map:
+            apply_points_to_samples(
+                samples,
+                points_map,
+                threshold=args.point_threshold,
+                sale_threshold=args.sale_threshold,
+            )
 
     return samples, all_devices, meta
 
@@ -2680,11 +3888,18 @@ def main(argv: list[str] | None = None) -> int:
         copy_js_to_clipboard()
         return 0
 
+    if args.copy_books_js:
+        copy_books_js_to_clipboard()
+        return 0
+
+    mode = "books" if args.books else "samples"
+
     if args.inspect:
-        target = Path(args.input) if args.input else find_latest_raw_json()
+        target = Path(args.input) if args.input else find_latest_raw_json(mode=mode)
         if target is None or not target.is_file():
+            expected = "kindle_books_raw.json" if mode == "books" else "kindle_samples_raw.json"
             print(
-                "エラー: 検査対象の kindle_samples_raw.json が見つかりません。",
+                f"エラー: 検査対象の {expected} が見つかりません。",
                 file=sys.stderr,
             )
             return 1
@@ -2707,6 +3922,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.only_downloaded:
         samples = [s for s in samples if s.downloaded]
+    if args.only_purchased:
+        samples = [s for s in samples if _origin_type_label(s.origin_type) == "購入済み"]
     if args.only_50_point:
         samples = [s for s in samples if s.is_high_point]
     if args.only_sale:
@@ -2716,21 +3933,34 @@ def main(argv: list[str] | None = None) -> int:
     if args.only_kindle_plus:
         samples = [s for s in samples if s.is_ku]
 
-    csv_path = args.out_dir / args.csv_name
-    html_path = args.out_dir / args.html_name
-    write_csv(samples, csv_path)
+    csv_name = args.csv_name or ("kindle_books.csv" if mode == "books" else "kindle_samples.csv")
+    html_name = args.html_name or ("kindle_books.html" if mode == "books" else "kindle_samples.html")
+    csv_path = args.out_dir / csv_name
+    html_path = args.out_dir / html_name
+    write_csv(samples, csv_path, mode=mode)
     write_html(samples, html_path, meta=meta, all_devices=all_devices)
 
     downloaded_count = sum(1 for s in samples if s.downloaded)
-    high_point_count = sum(1 for s in samples if s.is_high_point)
-    sale_count = sum(1 for s in samples if s.is_on_sale)
-    ku_count = sum(1 for s in samples if s.is_ku)
-    checked_count = sum(1 for s in samples if s.points_checked_at)
-    print(
-        f"出力完了: 全 {len(samples)} 件"
-        f"（🔥50%還元: {high_point_count} 件 / 🏷️セール対象: {sale_count} 件"
-        f" / 📚Kindle+: {ku_count} 件 / 確認済み: {checked_count} 件 / DL済み: {downloaded_count} 件）"
-    )
+    if mode == "books":
+        purchased_count = sum(1 for s in samples if _origin_type_label(s.origin_type) == "購入済み")
+        ku_count = sum(1 for s in samples if _origin_type_label(s.origin_type) == "Kindle+")
+        other_count = len(samples) - purchased_count - ku_count
+        read_count = sum(1 for s in samples if s.read_status == "既読")
+        print(
+            f"出力完了: 所有本 全 {len(samples)} 件"
+            f"（購入済み: {purchased_count} 件 / Kindle+貸出中: {ku_count} 件"
+            f" / その他: {other_count} 件 / 既読: {read_count} 件 / DL済み: {downloaded_count} 件）"
+        )
+    else:
+        high_point_count = sum(1 for s in samples if s.is_high_point)
+        sale_count = sum(1 for s in samples if s.is_on_sale)
+        ku_count = sum(1 for s in samples if s.is_ku)
+        checked_count = sum(1 for s in samples if s.points_checked_at)
+        print(
+            f"出力完了: 全 {len(samples)} 件"
+            f"（🔥50%還元: {high_point_count} 件 / 🏷️セール対象: {sale_count} 件"
+            f" / 📚Kindle+: {ku_count} 件 / 確認済み: {checked_count} 件 / DL済み: {downloaded_count} 件）"
+        )
     print(f"  CSV : {csv_path.resolve()}")
     print(f"  HTML: {html_path.resolve()}")
 
