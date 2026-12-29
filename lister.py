@@ -80,6 +80,7 @@ BOOKS_CSV_HEADERS = [
 
 ORIGIN_TYPE_LABELS = {
     "purchase": "購入済み",
+    "ku": "Kindle+",
     "kindleunlimited": "Kindle+",
     "koll": "Kindle+",
     "prime": "Prime Reading",

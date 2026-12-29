@@ -568,6 +568,12 @@ class TestOwnedBooksMode(unittest.TestCase):
                     "acquiredDate": "2026年11月01日",
                 },
                 {
+                    "asin": "B0B4",
+                    "title": "貸出本Ku実データ形式",
+                    "originType": "Ku",
+                    "acquiredDate": "2026年10月15日",
+                },
+                {
                     "asin": "B0B3",
                     "title": "Prime本",
                     "originType": "Prime",
@@ -582,10 +588,11 @@ class TestOwnedBooksMode(unittest.TestCase):
         }
         books, devices = lister.parse_mycd_json(raw, mode="books")
         self.assertEqual(devices, ["iPad"])
-        self.assertEqual([b.asin for b in books], ["B0B1", "B0B2", "B0B3"])
+        self.assertEqual([b.asin for b in books], ["B0B1", "B0B2", "B0B4", "B0B3"])
         self.assertEqual(lister._origin_type_label(books[0].origin_type), "購入済み")
         self.assertEqual(lister._origin_type_label(books[1].origin_type), "Kindle+")
-        self.assertEqual(lister._origin_type_label(books[2].origin_type), "Prime Reading")
+        self.assertEqual(lister._origin_type_label(books[2].origin_type), "Kindle+")
+        self.assertEqual(lister._origin_type_label(books[3].origin_type), "Prime Reading")
         self.assertEqual(books[0].read_status, "既読")
         self.assertEqual(books[0].source, "amazon_mycd_books")
 
